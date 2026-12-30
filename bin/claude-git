@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Use a host broker for Git pushes; run other Git commands in the container."""
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+GIT = "/usr/bin/git"
+
+
+def git_output(*args, cwd=None):
+    return subprocess.check_output([GIT, *args], cwd=cwd, text=True).strip()
+
+
+def main():
+    args = sys.argv[1:]
+    cwd = Path.cwd()
+    while len(args) >= 2 and args[0] == "-C":
+        cwd = (cwd / args[1]).resolve()
+        args = args[2:]
+
+    if not args or args[0] != "push" or not os.environ.get("CLAUDE_SANDBOX_GIT_PUSH_SOCKET"):
+        os.execv(GIT, [GIT, *sys.argv[1:]])
+
+    dry_run = False
+    set_upstream = False
+    push_args = []
+    for arg in args[1:]:
+        if arg in ("--dry-run", "-n"):
+            dry_run = True
+        elif arg in ("--set-upstream", "-u"):
+            set_upstream = True
+        elif arg.startswith("-"):
+            raise ValueError(f"Unsupported push option in sandbox: {arg}")
+        else:
+            push_args.append(arg)
+
+    if len(push_args) > 2 or (push_args and push_args[0] != "origin"):
+        raise ValueError("Sandboxed push supports only origin and one branch")
+
+    repo = git_output("rev-parse", "--show-toplevel", cwd=cwd)
+    branch = push_args[1] if len(push_args) == 2 else git_output("symbolic-ref", "--short", "HEAD", cwd=cwd)
+    if branch == "HEAD":
+        branch = git_output("symbolic-ref", "--short", "HEAD", cwd=cwd)
+    if branch.startswith("refs/heads/"):
+        branch = branch[len("refs/heads/") :]
+    subprocess.run([GIT, "show-ref", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo, check=True)
+    remote_url = git_output("remote", "get-url", "origin", cwd=repo)
+
+    with tempfile.TemporaryDirectory() as temporary:
+        bundle = Path(temporary) / "push.bundle"
+        subprocess.run([GIT, "bundle", "create", str(bundle), f"refs/heads/{branch}"], cwd=repo, check=True)
+        with bundle.open("rb") as file, socket.socket(socket.AF_UNIX) as connection:
+            connection.connect(os.environ["CLAUDE_SANDBOX_GIT_PUSH_SOCKET"])
+            header = {"repo": repo, "branch": branch, "remote_url": remote_url, "size": bundle.stat().st_size, "dry_run": dry_run}
+            connection.sendall(json.dumps(header).encode() + b"\n")
+            connection.sendfile(file)
+            connection.shutdown(socket.SHUT_WR)
+            response = json.loads(connection.makefile("rb").readline())
+
+    print(response["output"], end="", file=sys.stdout if response["ok"] else sys.stderr)
+    if not response["ok"]:
+        return 1
+    if not dry_run:
+        sha = git_output("rev-parse", f"refs/heads/{branch}", cwd=repo)
+        subprocess.run([GIT, "update-ref", f"refs/remotes/origin/{branch}", sha], cwd=repo, check=True)
+        if set_upstream:
+            subprocess.run([GIT, "branch", "--set-upstream-to", f"origin/{branch}", branch], cwd=repo, check=True)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.CalledProcessError, json.JSONDecodeError) as error:
+        print(f"Sandboxed git push failed: {error}", file=sys.stderr)
+        sys.exit(1)
