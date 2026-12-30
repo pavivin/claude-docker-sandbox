@@ -1,0 +1,10 @@
+[Unit]
+Description=Allowlisted host tasks for sandboxed Claude
+
+[Service]
+ExecStart=%h/.local/share/claude-sandbox/bin/claude-host-task-server %h/.config/claude-sandbox/host-tasks.json
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

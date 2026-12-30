@@ -1,0 +1,32 @@
+#!/usr/bin/env python3
+"""Request an allowlisted host systemd task from inside the sandbox."""
+
+import json
+import os
+import socket
+import sys
+
+
+def main(argv):
+    if len(argv) != 2 or argv[0] not in {"start", "status"}:
+        print("Usage: claude-host-task {start|status} TASK", file=sys.stderr)
+        return 2
+    socket_path = os.environ.get("CLAUDE_SANDBOX_TASK_SOCKET")
+    if not socket_path:
+        print("Host task broker is not configured for this sandbox.", file=sys.stderr)
+        return 2
+    with socket.socket(socket.AF_UNIX) as connection:
+        connection.settimeout(20)
+        connection.connect(socket_path)
+        connection.sendall(json.dumps({"action": argv[0], "task": argv[1]}).encode() + b"\n")
+        response = json.loads(connection.makefile("rb").readline())
+    print(response["output"], end="", file=sys.stdout if response["ok"] else sys.stderr)
+    return 0 if response["ok"] else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+        print(f"Host task request failed: {error}", file=sys.stderr)
+        sys.exit(1)
