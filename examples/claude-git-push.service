@@ -1,0 +1,10 @@
+[Unit]
+Description=Host Git push broker for sandboxed Claude
+
+[Service]
+ExecStart=%h/.local/share/claude-sandbox/bin/claude-git-push-server %h/.config/claude-sandbox/git-push.json
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

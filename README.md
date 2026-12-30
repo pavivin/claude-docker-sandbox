@@ -9,12 +9,31 @@ Run the Claude Code CLI in a Docker container with access to one workspace direc
 - The container has Docker bridge networking and can make outbound requests. This setup limits host file access; it does not prevent exfiltration of files or credentials that are intentionally mounted.
 - The host user who launches Docker may have broad Docker privileges. The container does not receive the Docker socket.
 - The terminal relay handles clipboard images on the host. It does not expose the desktop session to the container. Text selection and wheel scrolling use the terminal's native scrollback, so the launcher selects Claude's classic renderer.
+- Updates are disabled inside the container because the host binary is read-only there. Update the host installation instead.
 
 This is a local workstation setup, not a hardened boundary against the host user or a hostile Docker daemon.
 
+## How it works
+
+```mermaid
+flowchart LR
+    User[Host terminal] --> Relay[Terminal relay]
+    Relay --> Claude[Claude in Docker]
+    Relay --> Clipboard[Host clipboard image helper]
+    Clipboard --> Workspace[Allowed workspace]
+    Claude --> Workspace
+    Claude --> Profile[Selected Claude profile]
+    Claude --> Network[Docker bridge network]
+    Claude -->|allowlisted Git push| Socket[Private Unix socket]
+    Socket --> Broker[Host push broker]
+    Broker --> Mirror[Host-private Git mirror]
+    Mirror -->|host gh credentials| GitHub[GitHub]
+    Claude -. optional .-> Proxy[Host-local proxy bridge]
+```
+
 ## Requirements
 
-Linux, Docker, Python 3, `xclip`, `file`, a local Claude Code binary at `~/.local/bin/claude`, and an existing signed-in Claude profile. The image includes `git`, `git-lfs`, `ripgrep`, `python3`, build tools, and `socat`. Image paste currently supports X11; on Wayland it falls back to Claude's normal Ctrl+V handling.
+Linux, Docker, Python 3, `xclip`, `file`, a local Claude Code binary at `~/.local/bin/claude`, and an existing signed-in Claude profile. The image includes `git`, `git-lfs`, `ripgrep`, `python3`, build tools, and `socat`. Image paste currently supports X11; on Wayland it falls back to Claude's normal Ctrl+V handling. The optional Git push broker also needs `gh` authenticated on the host.
 
 ## Install
 
@@ -36,6 +55,31 @@ The launcher expects `~/.claude.json` and `~/.claude` to already exist. Set `CLA
 
 For Git commit identity without mounting your full `~/.gitconfig`, create `~/.local/share/claude-sandbox/gitconfig` containing only `[user]` name and email. This file is optional.
 
+## Git push without container credentials
+
+An ordinary `git push` inside the container cannot use host GitHub credentials. For selected repositories, the host push broker accepts a Git bundle over a private Unix socket, imports it into a host-private bare mirror, and pushes to the configured GitHub repository using the host's `gh` login. It never sends the token or the host's Git config into Docker.
+
+Create an allowlist outside the workspace. Replace the example path and repository name with your own:
+
+```bash
+install -d -m 700 ~/.config/claude-sandbox
+install -m 600 examples/git-push.json.example ~/.config/claude-sandbox/git-push.json
+${EDITOR:-vi} ~/.config/claude-sandbox/git-push.json
+gh auth login
+install -m 644 examples/claude-git-push.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now claude-git-push.service
+export CLAUDE_SANDBOX_GIT_PUSH_SOCKET="${XDG_RUNTIME_DIR}/claude-git-push.sock"
+```
+
+Set the socket variable in your shell startup file if you want it for every session. Restart Claude after changing the launcher environment. Inside an allowlisted repository and branch prefix, `git push origin <branch>`, `git push`, `git push -u origin <branch>`, and `git push --dry-run origin <branch>` use the broker. The broker refuses other repositories, branches outside the configured prefixes, remote URLs, multiple refspecs, force pushes, tags, and deletion. Its socket grants push authority to the allowlisted repositories and branch prefixes, so keep the host allowlist and socket private.
+
+For other Git commands, the container runs its own `git`. GitHub issue and PR commands are not proxied; run `gh` on the host for now.
+
+## Updates
+
+The container sets `DISABLE_UPDATES=1`. Run `~/.local/bin/claude update` in a host terminal to update the read-only binary used by new containers. `claude doctor` may still show the date of an old failed update attempt; check its current `Auto-updates` line to see whether updates are disabled inside the sandbox.
+
 ## Host-local proxy (optional)
 
 Some account or API proxy setups listen only on `127.0.0.1` on the host. The container cannot reach that address directly. The optional [systemd bridge](examples/host-proxy-bridge.service) exposes the host proxy through a private Unix socket. Review the proxy's own access policy before enabling it.
@@ -54,3 +98,21 @@ The example assumes the host proxy listens on port `8787`. Set `CLAUDE_SANDBOX_P
 The default Claude renderer lets the terminal handle wheel scrolling and drag selection. `Ctrl+Shift+C` copies selected text in most Linux terminals. `Ctrl+V` with an X11 clipboard image creates a private image file under `<workspace>/.claude-paste/` and pastes that path into Claude. Other Ctrl+V input passes through unchanged. Clipboard image files remain in the workspace until you remove them.
 
 The terminal relay drops mouse-reporting escape sequences that would prevent native selection. It also disables alternate-scroll, which otherwise turns wheel movement into arrow keys.
+
+## Current status
+
+| Capability | Status |
+| --- | --- |
+| Claude CLI, workspace restriction, terminal text selection and wheel scroll | Working in the classic renderer |
+| X11 clipboard image paste with Ctrl+V | Working; creates a file in the workspace |
+| Git branch push over HTTPS | Available only through the configured host broker and allowlist |
+| Host-local HTTP proxy | Optional bridge; configure it when your account setup requires it |
+| Wayland clipboard image paste | Not implemented |
+| `gh` issues and PRs, SSH/SFTP, cloud credentials and host Docker commands | Not exposed to the container |
+| Claude auto-update inside Docker | Disabled; update the host binary |
+
+## Next steps
+
+1. Exercise the Git broker with the repositories that need container-side pushes and add each to the host allowlist.
+2. Add a Wayland clipboard image helper while keeping desktop sockets outside Docker.
+3. Add narrowly scoped bridges for other host operations only when a concrete workflow needs them.

@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Push allowlisted Git bundles from the host without sharing host credentials."""
+
+import json
+import hashlib
+import os
+import re
+import socketserver
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+MAX_BUNDLE_BYTES = 512 * 1024 * 1024
+MAX_HEADER_BYTES = 4096
+GIT = "/usr/bin/git"
+
+
+def git_env():
+    keep = ("HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+    env = {key: os.environ[key] for key in keep if key in os.environ}
+    env.update(
+        PATH="/snap/bin:/usr/local/bin:/usr/bin:/bin",
+        GIT_CONFIG_GLOBAL="/dev/null",
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_TERMINAL_PROMPT="0",
+        GIT_ASKPASS="/bin/false",
+        GH_PROMPT_DISABLED="1",
+    )
+    return env
+
+
+def run_git(*args):
+    return subprocess.run([GIT, *args], env=git_env(), capture_output=True, text=True, timeout=180)
+
+
+def check_git(result):
+    if result.returncode:
+        raise RuntimeError(result.stdout + result.stderr)
+
+
+def load_repositories(path):
+    config = json.loads(path.read_text())
+    repositories = {}
+    for item in config["repositories"]:
+        repo = str(Path(item["path"]).expanduser().resolve())
+        github = item["github"]
+        branch_prefixes = item["branch_prefixes"]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", github):
+            raise ValueError(f"Invalid GitHub repository name: {github}")
+        if not isinstance(branch_prefixes, list) or not branch_prefixes or any(
+            not isinstance(prefix, str)
+            or not prefix.endswith("/")
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", prefix)
+            for prefix in branch_prefixes
+        ):
+            raise ValueError(f"Invalid branch prefixes for {github}")
+        if repo in repositories:
+            raise ValueError(f"Duplicate repository: {repo}")
+        repositories[repo] = (github, branch_prefixes)
+    if not repositories:
+        raise ValueError("The Git push allowlist is empty")
+    return repositories
+
+
+class PushHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(60)
+        try:
+            response = self.handle_push()
+        except (OSError, ValueError, RuntimeError, KeyError, UnicodeDecodeError, json.JSONDecodeError) as error:
+            response = {"ok": False, "output": f"Host Git push broker: {error}\n"}
+        self.wfile.write(json.dumps(response).encode() + b"\n")
+
+    def handle_push(self):
+        header_bytes = self.rfile.readline(MAX_HEADER_BYTES + 1)
+        if len(header_bytes) > MAX_HEADER_BYTES or not header_bytes.endswith(b"\n"):
+            raise ValueError("Invalid request header")
+        request = json.loads(header_bytes)
+        if not isinstance(request, dict):
+            raise ValueError("Invalid request body")
+        repo = request["repo"]
+        branch = request["branch"]
+        remote_url = request["remote_url"]
+        size = request["size"]
+        dry_run = request["dry_run"]
+        if not isinstance(repo, str) or not isinstance(remote_url, str):
+            raise ValueError("Invalid repository or remote URL")
+        target = self.server.repositories.get(repo)
+        if target is None:
+            raise ValueError("Repository is not in the host allowlist")
+        github, branch_prefixes = target
+        if remote_url != f"https://github.com/{github}.git":
+            raise ValueError("Origin URL does not match the host allowlist")
+        if not isinstance(branch, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,150}", branch):
+            raise ValueError("Invalid branch name")
+        check_git(run_git("check-ref-format", "--branch", branch))
+        if not any(branch.startswith(prefix) for prefix in branch_prefixes):
+            raise ValueError("Branch is not in the host allowlist")
+        if type(size) is not int or not 0 < size <= MAX_BUNDLE_BYTES or type(dry_run) is not bool:
+            raise ValueError("Invalid bundle size or dry-run flag")
+
+        with tempfile.TemporaryDirectory(dir=self.server.state_dir) as temporary:
+            bundle = Path(temporary) / "push.bundle"
+            with bundle.open("wb") as file:
+                remaining = size
+                while remaining:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError("Incomplete Git bundle")
+                    file.write(chunk)
+                    remaining -= len(chunk)
+
+            mirror = self.server.state_dir / (hashlib.sha256(github.encode()).hexdigest() + ".git")
+            if not mirror.exists():
+                check_git(run_git("init", "--bare", "--template=/dev/null", str(mirror)))
+            ref = f"refs/heads/{branch}"
+            check_git(run_git("-C", str(mirror), "fetch", "--no-tags", "--force", str(bundle), f"{ref}:{ref}"))
+            push = [
+                "-C", str(mirror),
+                "-c", "credential.helper=",
+                "-c", "credential.helper=!gh auth git-credential",
+                "-c", "core.hooksPath=/dev/null",
+                "push",
+            ]
+            if dry_run:
+                push.append("--dry-run")
+            push.extend((f"https://github.com/{github}.git", f"{ref}:{ref}"))
+            result = run_git(*push)
+            return {"ok": result.returncode == 0, "output": result.stdout + result.stderr}
+
+
+def main():
+    config_path = Path(sys.argv[1])
+    repositories = load_repositories(config_path)
+    state_dir = Path.home() / ".local/share/claude-sandbox/git-push-state"
+    state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(state_dir, 0o700)
+    socket_path = Path(os.environ["XDG_RUNTIME_DIR"]) / "claude-git-push.sock"
+    socket_path.unlink(missing_ok=True)
+    os.umask(0o077)
+    with socketserver.UnixStreamServer(str(socket_path), PushHandler) as server:
+        server.repositories = repositories
+        server.state_dir = state_dir
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

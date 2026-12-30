@@ -1,0 +1,9 @@
+{
+  "repositories": [
+    {
+      "path": "/home/you/projects/example",
+      "github": "you/example",
+      "branch_prefixes": ["feature/", "bugfix/"]
+    }
+  ]
+}

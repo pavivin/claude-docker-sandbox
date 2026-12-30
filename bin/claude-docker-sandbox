@@ -43,6 +43,20 @@ if [[ -n "$proxy_socket" ]]; then
   mounts+=(--mount "type=bind,src=$proxy_socket,dst=/run/claude-host-proxy.sock")
 fi
 
+git_push_env=()
+if [[ -n "${CLAUDE_SANDBOX_GIT_PUSH_SOCKET:-}" ]]; then
+  git_push_socket=$(realpath -- "$CLAUDE_SANDBOX_GIT_PUSH_SOCKET")
+  if [[ ! -S "$git_push_socket" ]]; then
+    echo "Git push broker socket is missing: $git_push_socket" >&2
+    exit 2
+  fi
+  mounts+=(
+    --mount "type=bind,src=$git_push_socket,dst=/run/claude-git-push.sock,readonly"
+    --mount "type=bind,src=$(dirname "$(realpath -- "$0")")/claude-git,dst=/usr/local/bin/git,readonly"
+  )
+  git_push_env=(--env CLAUDE_SANDBOX_GIT_PUSH_SOCKET=/run/claude-git-push.sock)
+fi
+
 terminal=()
 if [[ -t 0 && -t 1 ]]; then
   terminal=(--tty)
@@ -71,9 +85,11 @@ exec docker run --rm --init --interactive "${terminal[@]}" \
   --env "TERM=${TERM:-xterm-256color}" --env "LANG=${LANG:-C.UTF-8}" \
   --env "CLAUDE_CONFIG_DIR=$config_dir" \
   --env CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 \
+  --env DISABLE_UPDATES=1 \
   --env "PATH=/usr/local/bin:/usr/bin:/bin" \
   --env DISABLE_TELEMETRY=1 --env DISABLE_ERROR_REPORTING=1 \
   --env "CLAUDE_SANDBOX_PROXY_PORT=${CLAUDE_SANDBOX_PROXY_PORT:-8787}" \
+  "${git_push_env[@]}" \
   "${mounts[@]}" \
   claude-sandbox:local /bin/bash -c \
   'if [[ -S /run/claude-host-proxy.sock ]]; then socat "TCP-LISTEN:${CLAUDE_SANDBOX_PROXY_PORT},bind=127.0.0.1,fork,reuseaddr" UNIX-CONNECT:/run/claude-host-proxy.sock & fi; exec "$@"' \
