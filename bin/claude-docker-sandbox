@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-workspace=$(realpath -- "${CLAUDE_SANDBOX_ROOT:-$HOME/Desktop}")
+workspace=$(python3 "$(dirname "$(realpath -- "$0")")/sandbox_config.py")
 cwd=$(realpath -- "$PWD")
 case "$cwd" in
   "$workspace"|"$workspace"/*) ;;

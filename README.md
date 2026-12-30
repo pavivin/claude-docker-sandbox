@@ -35,6 +35,18 @@ flowchart LR
 
 Linux, Docker, Python 3, `xclip`, `file`, a local Claude Code binary at `~/.local/bin/claude`, and an existing signed-in Claude profile. The image includes `git`, `git-lfs`, `ripgrep`, `python3`, build tools, and `socat`. Image paste currently supports X11; on Wayland it falls back to Claude's normal Ctrl+V handling. The optional Git push broker also needs `gh` authenticated on the host.
 
+## Tested system
+
+This setup has been exercised on the following workstation. Other Linux distributions and terminals have not been verified yet.
+
+| Component | Tested version |
+| --- | --- |
+| Host | Linux Mint 22.3 (Zena), x86_64; kernel 7.0.0-56-generic |
+| Desktop and terminal | X11; GNOME Terminal 3.52.0 with VTE 0.76.0 |
+| Docker | Engine 29.10.2; Ubuntu 24.04 container image |
+| Host tools | Python 3.12.3, Git 2.43.0, xclip 0.13, systemd 255 |
+| Claude Code | Native CLI 2.1.358 |
+
 ## Install
 
 ```bash
@@ -42,6 +54,16 @@ docker build -t claude-sandbox:local docker/
 install -d -m 700 ~/.local/share/claude-sandbox/bin
 install -m 755 bin/* ~/.local/share/claude-sandbox/bin/
 ```
+
+Configure the one directory Claude may access. The file stays on the host and is not mounted into Docker:
+
+```bash
+install -d -m 700 ~/.config/claude-sandbox
+install -m 600 examples/config.json.example ~/.config/claude-sandbox/config.json
+${EDITOR:-vi} ~/.config/claude-sandbox/config.json
+```
+
+Set `workspace` to an existing directory, for example `~/projects`. The default is `~/Desktop` if the config file is absent. `CLAUDE_SANDBOX_ROOT` overrides the file for one launch. The launcher rejects the home directory and its parents as overly broad workspace roots.
 
 Put `~/.local/share/claude-sandbox/bin` before `~/.local/bin` in your `PATH`. For Bash:
 
@@ -51,7 +73,7 @@ echo 'export PATH="$HOME/.local/share/claude-sandbox/bin:$PATH"' >> ~/.bashrc
 
 Start a new shell, enter the workspace, and run `claude`. The wrapper rejects a working directory outside the workspace. Existing Claude sessions keep their old launch environment until restarted.
 
-The launcher expects `~/.claude.json` and `~/.claude` to already exist. Set `CLAUDE_CONFIG_DIR` to use another `.claude*` profile in your home directory. Set `CLAUDE_SANDBOX_ROOT` to a different directory before launching if `~/Desktop` is not the workspace you want to expose. Set `CLAUDE_SANDBOX_CLAUDE_BIN` if the host executable lives elsewhere.
+The launcher expects `~/.claude.json` and `~/.claude` to already exist. Set `CLAUDE_CONFIG_DIR` to use another `.claude*` profile in your home directory. Set `CLAUDE_SANDBOX_CLAUDE_BIN` if the host executable lives elsewhere.
 
 For Git commit identity without mounting your full `~/.gitconfig`, create `~/.local/share/claude-sandbox/gitconfig` containing only `[user]` name and email. This file is optional.
 
@@ -103,7 +125,7 @@ The terminal relay drops mouse-reporting escape sequences that would prevent nat
 
 | Capability | Status |
 | --- | --- |
-| Claude CLI, workspace restriction, terminal text selection and wheel scroll | Working in the classic renderer |
+| Claude CLI, one configurable workspace, terminal text selection and wheel scroll | Working in the classic renderer |
 | X11 clipboard image paste with Ctrl+V | Working; creates a file in the workspace |
 | Git branch push over HTTPS | Available only through the configured host broker and allowlist |
 | Host-local HTTP proxy | Optional bridge; configure it when your account setup requires it |
@@ -111,8 +133,13 @@ The terminal relay drops mouse-reporting escape sequences that would prevent nat
 | `gh` issues and PRs, SSH/SFTP, cloud credentials and host Docker commands | Not exposed to the container |
 | Claude auto-update inside Docker | Disabled; update the host binary |
 
-## Next steps
+## Backlog
 
-1. Exercise the Git broker with the repositories that need container-side pushes and add each to the host allowlist.
-2. Add a Wayland clipboard image helper while keeping desktop sockets outside Docker.
-3. Add narrowly scoped bridges for other host operations only when a concrete workflow needs them.
+| Priority | Work | Why |
+| --- | --- | --- |
+| 1 | Make installation and host-specific overrides reproducible from this repository | The tested workstation still has a locally customized launcher; copying updates by hand can leave it behind. |
+| 1 | Add Wayland image paste through a host helper | Ctrl+V with an image is currently verified only on X11. |
+| 2 | Add scoped GitHub issue and PR operations | `git push` works through the broker, but `gh` commands still need a host terminal. |
+| 2 | Define task-specific access for SSH/SFTP and cloud commands | These tools have no host credentials in the container. |
+| 3 | Test real terminal selection, scrolling, and image paste automatically | Current automated tests cover terminal sequences; interactive behavior was checked manually. |
+| 3 | Support several separate workspace roots | The config currently permits one directory tree at a time. |
