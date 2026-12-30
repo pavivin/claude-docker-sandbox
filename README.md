@@ -50,6 +50,22 @@ This setup has been exercised on the following workstation. Other Linux distribu
 | Host tools | Python 3.12.3, Git 2.43.0, xclip 0.13, systemd 255 |
 | Claude Code | Native CLI 2.1.358 |
 
+## Docker overhead measured on this workstation
+
+Measurements on 2026-12-30, with Docker's layers already cached:
+
+| Probe | Result |
+| --- | --- |
+| Current Ubuntu image | 511 MB reported image size |
+| Equivalent tools on `python:3.12-slim-bookworm` | 480 MB; 31 MB smaller |
+| Warm `docker run --rm --init … true`, five runs | 0.286 s median on Ubuntu; 0.271 s on slim |
+| Full sandbox launcher running `claude --version`, five runs | 0.384 s median |
+| Ten idle containers with init, shell, and socat | 12.9 MiB total container memory reported by Docker |
+
+The idle probe excludes Claude's own memory and the host's Docker shim processes. Image layers are shared among containers, so ten sessions do not use ten copies of the 511 MB image. The slim base saved about 6% of image size without a meaningful startup improvement; the current Ubuntu base retains the tested toolchain. GCC, G++, and their development libraries account for much of the remaining image size, but removing them would break native builds inside Claude sessions.
+
+The Dockerfile already installs packages in one cached layer and removes APT indexes. A repeated build reused that layer. Multi-stage would not reduce this image: it builds no artifact to copy, and the installed tools are needed at runtime. A BuildKit download cache could help when the package list changes, but would not reduce container memory or the final image. For security updates, rebuild deliberately with `docker build --pull --no-cache -t claude-sandbox:local docker/`; ordinary cached builds do not refresh APT packages.
+
 ## Install
 
 ```bash
