@@ -1,0 +1,10 @@
+[Unit]
+Description=Unix socket bridge to a host-local HTTP proxy
+
+[Service]
+ExecStart=/usr/bin/socat UNIX-LISTEN:%t/claude-host-proxy.sock,fork,unlink-early,mode=0600 TCP:127.0.0.1:8787
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

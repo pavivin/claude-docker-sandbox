@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+workspace=$(realpath -- "${CLAUDE_SANDBOX_ROOT:-$HOME/Desktop}")
+cwd=$(realpath -- "$PWD")
+case "$cwd" in
+  "$workspace"|"$workspace"/*) ;;
+  *) echo "Claude is limited to $workspace; start it there." >&2; exit 2 ;;
+esac
+
+config_dir=$(realpath -- "${CLAUDE_CONFIG_DIR:-$HOME/.claude}")
+case "$config_dir" in
+  "$HOME/.claude"|"$HOME/.claude"*) ;;
+  *) echo "Claude config directory must be a .claude profile in your home directory." >&2; exit 2 ;;
+esac
+
+host_claude=$(realpath -- "${CLAUDE_SANDBOX_CLAUDE_BIN:-$HOME/.local/bin/claude}")
+profile_state="$HOME/.claude.json"
+if [[ ! -f "$profile_state" ]]; then
+  echo "Claude profile state is missing: $profile_state" >&2
+  exit 2
+fi
+
+mounts=(
+  --mount "type=bind,src=$workspace,dst=$workspace"
+  --mount "type=bind,src=$config_dir,dst=$config_dir"
+  --mount "type=bind,src=$profile_state,dst=$profile_state"
+  --mount "type=bind,src=$host_claude,dst=/usr/local/bin/claude-native,readonly"
+)
+
+gitconfig="$HOME/.local/share/claude-sandbox/gitconfig"
+if [[ -f "$gitconfig" ]]; then
+  mounts+=(--mount "type=bind,src=$gitconfig,dst=$HOME/.gitconfig,readonly")
+fi
+
+proxy_socket="${CLAUDE_SANDBOX_PROXY_SOCKET:-}"
+if [[ -n "$proxy_socket" ]]; then
+  proxy_socket=$(realpath -- "$proxy_socket")
+  if [[ ! -S "$proxy_socket" ]]; then
+    echo "Proxy socket is not a Unix socket: $proxy_socket" >&2
+    exit 2
+  fi
+  mounts+=(--mount "type=bind,src=$proxy_socket,dst=/run/claude-host-proxy.sock")
+fi
+
+terminal=()
+if [[ -t 0 && -t 1 ]]; then
+  terminal=(--tty)
+fi
+
+claude_args=("$@")
+case "${1:-}" in
+  accept-program|agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade)
+    ;;
+  -*)
+    claude_args=(--add-dir "$workspace" "$@")
+    ;;
+  *)
+    claude_args=("$@" --add-dir "$workspace")
+    ;;
+esac
+
+exec docker run --rm --init --interactive "${terminal[@]}" \
+  --network bridge --read-only --cap-drop=ALL \
+  --security-opt no-new-privileges \
+  --user "$(id -u):$(id -g)" \
+  --tmpfs "$HOME:rw,nosuid,nodev,uid=$(id -u),gid=$(id -g)" \
+  --tmpfs /tmp:rw,nosuid,nodev \
+  --workdir "$cwd" \
+  --env "HOME=$HOME" --env "USER=$USER" \
+  --env "TERM=${TERM:-xterm-256color}" --env "LANG=${LANG:-C.UTF-8}" \
+  --env "CLAUDE_CONFIG_DIR=$config_dir" \
+  --env CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1 \
+  --env "PATH=/usr/local/bin:/usr/bin:/bin" \
+  --env DISABLE_TELEMETRY=1 --env DISABLE_ERROR_REPORTING=1 \
+  --env "CLAUDE_SANDBOX_PROXY_PORT=${CLAUDE_SANDBOX_PROXY_PORT:-8787}" \
+  "${mounts[@]}" \
+  claude-sandbox:local /bin/bash -c \
+  'if [[ -S /run/claude-host-proxy.sock ]]; then socat "TCP-LISTEN:${CLAUDE_SANDBOX_PROXY_PORT},bind=127.0.0.1,fork,reuseaddr" UNIX-CONNECT:/run/claude-host-proxy.sock & fi; exec "$@"' \
+  -- /usr/local/bin/claude-native "${claude_args[@]}"

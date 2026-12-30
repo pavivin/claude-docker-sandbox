@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Save one clipboard image under Desktop without exposing X11 to Claude."""
+
+import os
+import secrets
+import subprocess
+import sys
+from pathlib import Path
+
+
+FORMATS = (
+    ("image/png", "png"),
+    ("image/jpeg", "jpg"),
+    ("image/webp", "webp"),
+    ("image/gif", "gif"),
+)
+
+
+def main():
+    if not os.environ.get("DISPLAY"):
+        print("Run this command in a host terminal with clipboard access.", file=sys.stderr)
+        return 2
+
+    desktop = Path(os.environ.get("CLAUDE_SANDBOX_ROOT", Path.home() / "Desktop")).resolve()
+    root = os.open(desktop, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            os.mkdir(".claude-paste", mode=0o700, dir_fd=root)
+        except FileExistsError:
+            pass
+        folder = os.open(
+            ".claude-paste", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root
+        )
+    finally:
+        os.close(root)
+
+    try:
+        os.fchmod(folder, 0o700)
+        for mime, extension in FORMATS:
+            name = f"image-{secrets.token_hex(8)}.{extension}"
+            fd = os.open(
+                name,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                0o600,
+                dir_fd=folder,
+            )
+            valid = False
+            try:
+                with os.fdopen(fd, "w+b", closefd=False) as image:
+                    try:
+                        copied = subprocess.run(
+                            ["xclip", "-selection", "clipboard", "-out", "-t", mime],
+                            stdout=image,
+                            stderr=subprocess.DEVNULL,
+                            timeout=5,
+                            check=False,
+                        )
+                    except subprocess.TimeoutExpired:
+                        continue
+                    if copied.returncode or not os.fstat(fd).st_size:
+                        continue
+                    image.seek(0)
+                    detected = subprocess.run(
+                        ["file", "--brief", "--mime-type", "-"],
+                        stdin=image,
+                        capture_output=True,
+                        check=False,
+                    )
+                    valid = detected.returncode == 0 and detected.stdout.strip() == mime.encode()
+            finally:
+                os.close(fd)
+                if not valid:
+                    os.unlink(name, dir_fd=folder)
+            if valid:
+                print(desktop / ".claude-paste" / name)
+                return 0
+        print("Clipboard has no supported PNG, JPEG, WebP or GIF image.", file=sys.stderr)
+        return 1
+    finally:
+        os.close(folder)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
