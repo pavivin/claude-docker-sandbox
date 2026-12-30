@@ -28,6 +28,9 @@ flowchart LR
     Socket --> Broker[Host push broker]
     Broker --> Mirror[Host-private Git mirror]
     Mirror -->|host gh credentials| GitHub[GitHub]
+    Claude -->|allowlisted start/status| TaskSocket[Private task socket]
+    TaskSocket --> TaskBroker[Host task broker]
+    TaskBroker --> Units[Allowlisted systemd user services]
     Claude -. optional .-> Proxy[Host-local proxy bridge]
 ```
 
@@ -98,6 +101,39 @@ Set the socket variable in your shell startup file if you want it for every sess
 
 For other Git commands, the container runs its own `git`. GitHub issue and PR commands are not proxied; run `gh` on the host for now.
 
+## Run selected host tasks
+
+The host task broker can start or inspect explicitly listed systemd **user services**. It cannot run arbitrary shell commands. This lets a sandboxed Claude start a host job that needs credentials or tools which are deliberately unavailable in Docker. The broker returns only systemd state; the job keeps its own output files and logs.
+
+Create a private allowlist and replace `example.service` with a user service you already maintain:
+
+```bash
+install -d -m 700 ~/.config/claude-sandbox
+install -m 600 examples/host-tasks.json.example ~/.config/claude-sandbox/host-tasks.json
+${EDITOR:-vi} ~/.config/claude-sandbox/host-tasks.json
+install -m 644 examples/claude-host-task.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now claude-host-task.service
+export CLAUDE_SANDBOX_TASK_SOCKET="${XDG_RUNTIME_DIR}/claude-host-task.sock"
+```
+
+Start a new Claude session after setting the socket variable. In the container, `claude-host-task status example` shows the service state and `claude-host-task start example` queues the service on the host. A `start` response confirms that systemd accepted the request; check `status` later for the job result. The host allowlist specifies which task names map to which units and whether `start` is permitted. The socket and allowlist are private to the host user.
+
+If Claude Code's tool permissions block the command, add only the exact command rules you want to the project's `.claude/settings.local.json`:
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "Bash(claude-host-task status example)",
+      "Bash(claude-host-task start example)"
+    ]
+  }
+}
+```
+
+Claude Code ignores local permission rules until you accept its trust dialog for that project. Grant `start` only for jobs you are willing to let Claude trigger without another prompt.
+
 ## Updates
 
 The container sets `DISABLE_UPDATES=1`. Run `~/.local/bin/claude update` in a host terminal to update the read-only binary used by new containers. `claude doctor` may still show the date of an old failed update attempt; check its current `Auto-updates` line to see whether updates are disabled inside the sandbox.
@@ -128,9 +164,10 @@ The terminal relay drops mouse-reporting escape sequences that would prevent nat
 | Claude CLI, one configurable workspace, terminal text selection and wheel scroll | Working in the classic renderer |
 | X11 clipboard image paste with Ctrl+V | Working; creates a file in the workspace |
 | Git branch push over HTTPS | Available only through the configured host broker and allowlist |
+| Starting and checking host user services | Status checked from Docker; start limited to units in the private task allowlist |
 | Host-local HTTP proxy | Optional bridge; configure it when your account setup requires it |
 | Wayland clipboard image paste | Not implemented |
-| `gh` issues and PRs, SSH/SFTP, cloud credentials and host Docker commands | Not exposed to the container |
+| `gh` issues and PRs, direct SSH/SFTP, cloud credentials and host Docker commands | Not exposed to the container |
 | Claude auto-update inside Docker | Disabled; update the host binary |
 
 ## Backlog
@@ -140,6 +177,6 @@ The terminal relay drops mouse-reporting escape sequences that would prevent nat
 | 1 | Make installation and host-specific overrides reproducible from this repository | The tested workstation still has a locally customized launcher; copying updates by hand can leave it behind. |
 | 1 | Add Wayland image paste through a host helper | Ctrl+V with an image is currently verified only on X11. |
 | 2 | Add scoped GitHub issue and PR operations | `git push` works through the broker, but `gh` commands still need a host terminal. |
-| 2 | Define task-specific access for SSH/SFTP and cloud commands | These tools have no host credentials in the container. |
+| 2 | Add scoped direct SSH/SFTP or cloud operations where a host user service does not fit | Those credentials remain outside the container. |
 | 3 | Test real terminal selection, scrolling, and image paste automatically | Current automated tests cover terminal sequences; interactive behavior was checked manually. |
 | 3 | Support several separate workspace roots | The config currently permits one directory tree at a time. |

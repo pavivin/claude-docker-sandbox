@@ -1,0 +1,8 @@
+{
+  "tasks": {
+    "example": {
+      "unit": "example.service",
+      "actions": ["status", "start"]
+    }
+  }
+}

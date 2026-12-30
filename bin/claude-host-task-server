@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Expose only explicitly allowlisted user services to a sandboxed CLI."""
+
+import json
+import os
+import re
+import socketserver
+import subprocess
+import sys
+from pathlib import Path
+
+
+SOCKET_NAME = "claude-host-task.sock"
+MAX_REQUEST = 4096
+ACTIONS = {"start", "status"}
+PROPERTIES = "LoadState,ActiveState,SubState,Result,ExecMainStatus,ExecMainStartTimestamp"
+
+
+def load_tasks(path):
+    data = json.loads(path.read_text())
+    if not isinstance(data, dict) or set(data) != {"tasks"} or not isinstance(data["tasks"], dict):
+        raise ValueError("task allowlist must have a tasks object")
+    tasks = {}
+    for name, spec in data["tasks"].items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_-]*", name):
+            raise ValueError("invalid task name")
+        if not isinstance(spec, dict) or set(spec) != {"unit", "actions"}:
+            raise ValueError(f"invalid task definition: {name}")
+        unit, actions = spec["unit"], spec["actions"]
+        if not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.@-]*\.service", unit):
+            raise ValueError(f"invalid systemd unit: {name}")
+        if not isinstance(actions, list) or not actions or any(not isinstance(action, str) or action not in ACTIONS for action in actions):
+            raise ValueError(f"invalid actions: {name}")
+        tasks[name] = (unit, frozenset(actions))
+    if not tasks:
+        raise ValueError("task allowlist is empty")
+    return tasks
+
+
+class TaskHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        self.request.settimeout(10)
+        try:
+            response = self.handle_request()
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, json.JSONDecodeError, UnicodeDecodeError) as error:
+            response = {"ok": False, "output": f"Host task broker: {error}\n"}
+        self.wfile.write(json.dumps(response).encode() + b"\n")
+
+    def handle_request(self):
+        line = self.rfile.readline(MAX_REQUEST + 1)
+        if len(line) > MAX_REQUEST or not line.endswith(b"\n"):
+            raise ValueError("invalid request")
+        request = json.loads(line)
+        if not isinstance(request, dict) or set(request) != {"action", "task"}:
+            raise ValueError("invalid request body")
+        action, name = request["action"], request["task"]
+        if not isinstance(name, str) or name not in self.server.tasks:
+            raise ValueError("task is not in the host allowlist")
+        unit, actions = self.server.tasks[name]
+        if not isinstance(action, str) or action not in actions:
+            raise ValueError("action is not allowed for this task")
+        command = ["/usr/bin/systemctl", "--user"]
+        if action == "start":
+            command += ["start", "--no-block", "--", unit]
+        else:
+            command += ["show", f"--property={PROPERTIES}", "--", unit]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=15, check=False)
+        output = result.stdout + result.stderr
+        if action == "start" and result.returncode == 0:
+            output = f"Queued {name} ({unit}) on the host.\n"
+        return {"ok": result.returncode == 0, "output": output}
+
+
+def main():
+    tasks = load_tasks(Path(sys.argv[1]))
+    socket_path = Path(os.environ["XDG_RUNTIME_DIR"]) / SOCKET_NAME
+    socket_path.unlink(missing_ok=True)
+    os.umask(0o077)
+    with socketserver.UnixStreamServer(str(socket_path), TaskHandler) as server:
+        server.tasks = tasks
+        server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
