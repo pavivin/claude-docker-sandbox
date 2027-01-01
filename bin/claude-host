@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+exec "${CLAUDE_SANDBOX_CLAUDE_BIN:-$HOME/.local/bin/claude}" "$@"
