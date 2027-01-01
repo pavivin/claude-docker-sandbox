@@ -92,6 +92,10 @@ echo 'export PATH="$HOME/.local/share/claude-sandbox/bin:$PATH"' >> ~/.bashrc
 
 Start a new shell, enter the workspace, and run `claude`. The wrapper rejects a working directory outside the workspace. Existing Claude sessions keep their old launch environment until restarted.
 
+Run `claude-host` from a host terminal when a task needs host tools or credentials. It starts the
+native Claude CLI with the same profile environment and full host access. An already running
+container keeps its original mounts; exit that session and start `claude-host` to switch.
+
 The launcher expects `~/.claude.json` and `~/.claude` to already exist. Set `CLAUDE_CONFIG_DIR` to use another `.claude*` profile in your home directory. Set `CLAUDE_SANDBOX_CLAUDE_BIN` if the host executable lives elsewhere.
 
 For Git commit identity without mounting your full `~/.gitconfig`, create `~/.local/share/claude-sandbox/gitconfig` containing only `[user]` name and email. This file is optional.
